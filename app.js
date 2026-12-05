@@ -35,6 +35,16 @@ function migrate() {
   if (!S.deadlines) S.deadlines = mkDeadlines(window.SEED.deadlines);
   if (!S.ordered) S.ordered = {};
   if (!S.snooze) S.snooze = {};
+  if (!S.parts) S.parts = [];
+  if (!S.fuel) S.fuel = [];
+  if (!S.expenses) S.expenses = [];
+  if (!S.car) S.car = { name: '', plate: '' };
+  if (!S.resetDefaults) {
+    // cosa resettare dopo la sostituzione (modificabile nella scheda della voce)
+    const def = { olio: 'Reset service olio motore', pastiglie: 'Reset service pastiglie (e sensori)', liquido_freni: 'Reset service liquido freni' };
+    S.items.forEach(i => { if (i.reset == null && def[i.id]) i.reset = def[i.id]; });
+    S.resetDefaults = true;
+  }
   // olio e filtro olio diventano una sola voce
   if (S.items.some(i => i.id === 'filtro_olio')) {
     S.items = S.items.filter(i => i.id !== 'filtro_olio');
@@ -51,6 +61,7 @@ function fromSeed() {
   s.ordered = {};
   s.snooze = {};
   s.deadlines = mkDeadlines(s.deadlines);
+  S = s; migrate();
   return s;
 }
 function loadSync() {
@@ -77,7 +88,7 @@ function save() {
 
 /* ---------- calcoli ---------- */
 function kmPoints() {
-  const pts = [...S.kmLog.map(p => ({ date: p.date, km: +p.km })), ...S.services.map(p => ({ date: p.date, km: +p.km }))]
+  const pts = [...S.kmLog.map(p => ({ date: p.date, km: +p.km })), ...S.services.map(p => ({ date: p.date, km: +p.km })), ...(S.fuel || []).map(p => ({ date: p.date, km: +p.km }))]
     .filter(p => p.date && p.km);
   pts.sort((a, b) => a.km - b.km);
   return pts;
@@ -323,19 +334,22 @@ function dlgService(svc, preItem) {
     <details ${s.desc || s.note ? 'open' : ''}><summary>Altri dettagli (descrizione, note)</summary>
     <label>Descrizione</label><input name="desc" value="${esc(s.desc)}" placeholder="Es. tagliando, sostituzione batteria">
     <label>Note (marca pezzi, dove comprati, meccanico)</label><textarea name="note" rows="3">${esc(s.note || '')}</textarea></details>
-    ${svc ? '<button type="button" class="btn danger small" id="delSvc" style="margin-top:12px">Elimina intervento</button>' : ''}`,
+    ${svc ? `<div class="row" style="margin-top:12px"><button type="button" class="btn sec small" id="ckSvc">✓ Checklist dopo l'officina (${checkProgress(svc).done}/${checkProgress(svc).tot})</button>
+      <button type="button" class="btn danger small" id="delSvc">Elimina intervento</button></div>` : ''}`,
     fd => {
       const items = picked();
       let desc = fd.get('desc').trim();
       if (!items.length && !desc) { toast('Tocca almeno una voce o scrivi una descrizione'); return false; }
       if (!desc && !svc) desc = items.map(i => (S.items.find(x => x.id === i) || {}).name).filter(Boolean).join(', ');
       const o = { date: fd.get('date'), km: +fd.get('km'), items, desc, cost: fd.get('cost') === '' ? '' : +fd.get('cost'), note: fd.get('note').trim() };
-      if (svc) Object.assign(svc, o); else { o.id = uid(); S.services.push(o); }
+      if (svc) Object.assign(svc, o); else { o.id = uid(); o.checks = []; S.services.push(o); }
       items.forEach(i => { delete S.ordered[i]; delete S.snooze[i]; });
       if (o.km > lastKm().km) S.kmLog.push({ date: o.date, km: o.km });
       save(); render(); toast('Intervento salvato');
+      if (!svc && checksFor(o).length) setTimeout(() => sheetChecklist(o), 150);
     }, f => {
       picked = chipPicker(f, 'it');
+      const ck = $('#ckSvc', f); if (ck) ck.onclick = () => { $('#dlg').close(); sheetChecklist(svc); };
       const d = $('#delSvc', f); if (d) d.onclick = () => confirmBox('Eliminare questo intervento?', 'Elimina', () => { S.services = S.services.filter(x => x !== svc); save(); render(); });
     });
 }
@@ -357,12 +371,15 @@ function dlgItemCard(id) {
     <div><label>Km</label><input name="lkm" type="number" inputmode="numeric" value="${last ? last.km : ''}"></div></div></div>
     <div class="section"><b>Ogni quanto si fa</b>
     <div class="grid2"><div><label>Km (0 = no)</label><input name="ikm" type="number" value="${item.intervalKm}"></div>
-    <div><label>Mesi (0 = no)</label><input name="im" type="number" value="${item.intervalMonths}"></div></div></div>
+    <div><label>Mesi (0 = no)</label><input name="im" type="number" value="${item.intervalMonths}"></div></div>
+    <label>Dopo la sostituzione resetta (vuoto = niente)</label><input name="reset" value="${esc(item.reset || '')}" placeholder="Es. Reset service olio motore"></div>
+    <div class="section"><div class="row space"><b>Pezzi</b><button type="button" class="btn sec small" id="qPart">+ Pezzo</button></div>
+    ${partsOf(id).map(p => `<div class="pick" data-pp="${p.id}"><span>${partLine(p)}</span><span class="muted">›</span></div>`).join('') || '<p class="muted">Nessun pezzo salvato.</p>'}</div>
     <div class="section"><b>Storico</b>${S.services.filter(x => x.items.includes(id)).sort((a, b) => b.km - a.km).map(x => `<div class="pick" data-hs="${x.id}"><span>${fmtDate(x.date)}${x.cost !== '' && x.cost != null ? ' · ' + fmtEur(x.cost) : ''}</span><b>${fmtKm(x.km)} km ›</b></div>`).join('') || '<p class="muted">Nessun intervento.</p>'}</div>`,
     fd => {
       const ikm = +fd.get('ikm') || 0, im = +fd.get('im') || 0;
       if (!ikm && !im) { toast('Serve almeno un intervallo'); return false; }
-      item.intervalKm = ikm; item.intervalMonths = im;
+      item.intervalKm = ikm; item.intervalMonths = im; item.reset = fd.get('reset').trim();
       const ld = fd.get('ldate'), lk = +fd.get('lkm');
       if (ld && lk && (!last || ld !== last.date || lk !== last.km)) {
         if (last && last.items.length === 1) { last.date = ld; last.km = lk; }
@@ -376,6 +393,8 @@ function dlgItemCard(id) {
       $('#qDone', f).onclick = () => { $('#dlg').close(); dlgService(null, id); };
       $('#qOrd', f).onclick = () => { $('#dlg').close(); toggleOrdered(id); };
       $('#qSnooze', f).onclick = () => { $('#dlg').close(); dlgSnooze(id); };
+      $('#qPart', f).onclick = () => { $('#dlg').close(); dlgPart(null, id); };
+      f.querySelectorAll('[data-pp]').forEach(d => d.onclick = () => { $('#dlg').close(); dlgPart(S.parts.find(p => p.id === d.dataset.pp)); });
       $('#qCal', f).onclick = () => {
         const d = orderDateFor(r);
         if (!d) { toast('Nessuna scadenza da segnare'); return; }
@@ -532,6 +551,249 @@ function importData() {
   inp.click();
 }
 
+/* ---------- km in una data (per costo al km) ---------- */
+function kmAt(dateIso) {
+  const pts = kmPoints().sort((a, b) => a.date.localeCompare(b.date) || a.km - b.km);
+  if (!pts.length) return null;
+  const t = parse(dateIso);
+  let prev = null, next = null;
+  for (const p of pts) { if (p.date <= dateIso) prev = p; else { next = p; break; } }
+  if (!prev) return pts[0].km;
+  if (!next) return prev.km + Math.max(0, daysBetween(parse(prev.date), t)) * kmPerDay();
+  const tot = daysBetween(parse(prev.date), parse(next.date));
+  return tot > 0 ? prev.km + (next.km - prev.km) * daysBetween(parse(prev.date), t) / tot : prev.km;
+}
+
+/* ---------- pezzi ---------- */
+const partsOf = itemId => S.parts.filter(p => (p.itemId || '') === (itemId || ''));
+const partsTotal = list => list.reduce((s, p) => s + (+p.price || 0) * (+p.qty || 1), 0);
+const partLine = p => `${esc(p.name)}${p.code ? ` · <b>${esc(p.code)}</b>` : ''}${(+p.qty || 1) > 1 ? ` · ×${p.qty}` : ''}${p.price !== '' && p.price != null ? ` · ${fmtEur(p.price)}` : ''}`;
+function dlgPart(part, itemId) {
+  const p = part || { itemId: itemId || '', name: '', code: '', qty: 1, price: '', note: '' };
+  openDialog(`<h2>${part ? 'Modifica pezzo' : 'Nuovo pezzo'}</h2>
+    <label>Per quale voce</label><select name="item"><option value="">Altro (nessuna voce)</option>${S.items.map(i => `<option value="${i.id}" ${p.itemId === i.id ? 'selected' : ''}>${esc(i.name)}</option>`).join('')}</select>
+    <label>Pezzo</label><input name="name" value="${esc(p.name)}" required placeholder="Es. Filtro olio Mann">
+    <label>Codice ricambio</label><input name="code" value="${esc(p.code)}" placeholder="Es. codice originale o della marca">
+    <div class="grid2"><div><label>Quantità</label><input name="qty" type="number" inputmode="numeric" value="${p.qty || 1}"></div>
+    <div><label>Prezzo pagato (€ cad.)</label><input name="price" type="number" step="0.01" inputmode="decimal" value="${p.price ?? ''}"></div></div>
+    <label>Note (marca, misure, alternative)</label><textarea name="note" rows="2">${esc(p.note || '')}</textarea>
+    ${part ? '<button type="button" class="btn danger small" id="delPart" style="margin-top:12px">Elimina pezzo</button>' : ''}`,
+    fd => {
+      const v = { itemId: fd.get('item'), name: fd.get('name').trim(), code: fd.get('code').trim(), qty: +fd.get('qty') || 1, price: fd.get('price') === '' ? '' : +fd.get('price'), note: fd.get('note').trim() };
+      if (part) Object.assign(part, v); else S.parts.push({ id: uid(), ...v });
+      save(); render(); toast('Pezzo salvato');
+    }, f => { const d = $('#delPart', f); if (d) d.onclick = () => confirmBox(`Eliminare "${p.name}"?`, 'Elimina', () => { S.parts = S.parts.filter(x => x !== part); save(); render(); }); });
+}
+function shareText(text, okMsg) {
+  if (navigator.share) { navigator.share({ text }).catch(() => { }); return; }
+  if (navigator.clipboard) navigator.clipboard.writeText(text).then(() => toast(okMsg || 'Copiato'), () => toast('Copia non riuscita'));
+}
+function viewParts() {
+  const sts = allStatuses().filter(r => ['order', 'soon', 'due'].includes(r.level));
+  const toOrder = sts.filter(r => !S.ordered[r.item.id]), taken = sts.filter(r => S.ordered[r.item.id]);
+  const block = r => {
+    const ps = partsOf(r.item.id), tot = partsTotal(ps);
+    return `<div style="padding:10px 0;border-bottom:1px solid var(--line)">
+      <div class="row space"><b>${esc(r.item.name)}</b><span class="badge ${r.level}">${LABEL[r.level]}</span></div>
+      <div class="muted">${itemLine(r)}</div>
+      ${ps.map(p => `<div class="tap" data-part="${p.id}" style="padding:4px 0">• ${partLine(p)}</div>`).join('') || `<div class="muted">Nessun pezzo salvato per questa voce.</div>`}
+      <div class="row space" style="margin-top:6px"><div class="row"><button class="btn sec small" data-addpart="${r.item.id}">+ Pezzo</button>
+        <button class="btn ${S.ordered[r.item.id] ? 'sec' : ''} small" data-ord="${r.item.id}">${S.ordered[r.item.id] ? 'Annulla "pezzi presi"' : 'Ho ordinato i pezzi'}</button></div>
+        ${tot ? `<span class="muted">circa ${fmtEur(tot)}</span>` : ''}</div></div>`;
+  };
+  const grand = partsTotal(toOrder.flatMap(r => partsOf(r.item.id)));
+  const groups = [...S.items.map(i => ({ id: i.id, name: i.name })), { id: '', name: 'Altri pezzi' }]
+    .map(g => ({ ...g, ps: partsOf(g.id) })).filter(g => g.ps.length);
+  return `<div class="row space" style="margin-bottom:12px"><h2 style="margin:0">Pezzi</h2><button class="btn" id="addPart">+ Pezzo</button></div>
+    <div class="card"><div class="row space"><h2 style="margin:0">Da ordinare ora</h2>${toOrder.length ? '<button class="btn sec small" id="copyList">Condividi lista</button>' : ''}</div>
+      ${toOrder.map(block).join('') || '<p class="muted">Niente da ordinare per ora. Le voci compaiono qui quando mancano ' + fmtKm(S.settings.orderKm) + ' km o ' + S.settings.orderDays + ' giorni.</p>'}
+      ${grand ? `<p style="text-align:right"><b>Totale stimato ${fmtEur(grand)}</b></p>` : ''}</div>
+    ${taken.length ? `<div class="card"><h2>Già presi, da montare</h2>${taken.map(block).join('')}</div>` : ''}
+    <div class="card"><h2>I tuoi pezzi</h2><p class="muted">Salva una volta codice e prezzo di ogni pezzo: la prossima volta li ritrovi pronti nella lista da ordinare.</p>
+      ${groups.map(g => `<div class="section"><b>${esc(g.name)}</b>${g.ps.map(p => `<div class="pick" data-part="${p.id}"><span>${partLine(p)}</span><span class="muted">›</span></div>`).join('')}</div>`).join('') || '<p class="muted">Nessun pezzo salvato.</p>'}</div>`;
+}
+function partsListText(list) {
+  return 'Pezzi da ordinare\n' + list.map(r => r.item.name + '\n' + (partsOf(r.item.id).map(p => `- ${p.name}${p.code ? ' (' + p.code + ')' : ''}${(+p.qty || 1) > 1 ? ' x' + p.qty : ''}`).join('\n') || '- (nessun pezzo salvato)')).join('\n\n');
+}
+
+/* ---------- rifornimenti ---------- */
+function fuelStats() {
+  const f = [...S.fuel].filter(x => x.km && x.liters).sort((a, b) => a.km - b.km || a.date.localeCompare(b.date));
+  const per = {};
+  let lastFull = -1, firstFull = -1, totL = 0, totKm = 0;
+  f.forEach((x, i) => {
+    if (!x.full) return;
+    if (lastFull >= 0) {
+      const l = f.slice(lastFull + 1, i + 1).reduce((s, y) => s + +y.liters, 0), km = x.km - f[lastFull].km;
+      if (km > 0) { per[x.id] = l / km * 100; totL += l; totKm += km; }
+    }
+    if (firstFull < 0) firstFull = i;
+    lastFull = i;
+  });
+  const withCons = f.filter(x => per[x.id]);
+  const last = withCons.length ? per[withCons[withCons.length - 1].id] : null;
+  const lastPrice = [...S.fuel].filter(x => x.eur && x.liters).sort((a, b) => b.date.localeCompare(a.date))[0];
+  return { per, avg: totKm ? totL / totKm * 100 : null, last, price: lastPrice ? lastPrice.eur / lastPrice.liters : null };
+}
+const fmtNum = (n, d = 1) => n == null ? '–' : Number(n).toLocaleString('it-IT', { minimumFractionDigits: d, maximumFractionDigits: d });
+function dlgFuel(x) {
+  const o = x || { date: todayIso(), km: lastKm().km, liters: '', eur: '', full: true, note: '' };
+  openDialog(`<h2>${x ? 'Modifica rifornimento' : 'Rifornimento'}</h2>
+    <label>Km sul cruscotto</label><input name="km" class="big" type="number" inputmode="numeric" value="${o.km}" required>
+    <div class="grid2"><div><label>Litri</label><input name="liters" type="number" step="0.01" inputmode="decimal" value="${o.liters}" required></div>
+    <div><label>Totale pagato (€)</label><input name="eur" type="number" step="0.01" inputmode="decimal" value="${o.eur}"></div></div>
+    <p class="muted" id="ppl"></p>
+    <label class="check"><input type="checkbox" name="full" ${o.full ? 'checked' : ''}>Pieno (serbatoio riempito)</label>
+    <p class="muted">Il consumo si calcola tra due pieni. Se fai un rifornimento parziale togli la spunta.</p>
+    <details><summary>Data e note</summary><label>Data</label><input name="date" type="date" value="${o.date}" required>
+    <label>Note</label><input name="note" value="${esc(o.note || '')}"></details>
+    ${x ? '<button type="button" class="btn danger small" id="delFuel" style="margin-top:12px">Elimina rifornimento</button>' : ''}`,
+    fd => {
+      const v = { date: fd.get('date'), km: +fd.get('km'), liters: +fd.get('liters'), eur: fd.get('eur') === '' ? '' : +fd.get('eur'), full: !!fd.get('full'), note: fd.get('note').trim() };
+      if (!v.km || !v.liters) { toast('Servono km e litri'); return false; }
+      if (x) Object.assign(x, v); else S.fuel.push({ id: uid(), ...v });
+      save(); render(); toast('Rifornimento salvato');
+    }, f => {
+      const upd = () => { const l = +f.liters.value, e = +f.eur.value; $('#ppl', f).textContent = l && e ? `${fmtNum(e / l, 3)} €/litro` : ''; };
+      f.liters.oninput = upd; f.eur.oninput = upd; upd();
+      if (!x) { f.km.focus(); f.km.select(); }
+      const d = $('#delFuel', f); if (d) d.onclick = () => confirmBox('Eliminare questo rifornimento?', 'Elimina', () => { S.fuel = S.fuel.filter(y => y !== x); save(); render(); });
+    });
+}
+
+/* ---------- spese ---------- */
+const CATS = ['Manutenzione', 'Gomme', 'Carburante', 'Bollo, assicurazione, revisione', 'Altro'];
+let spYear = String(new Date().getFullYear());
+function allCosts() {
+  const out = [];
+  const add = (date, cost, cat, desc, ref) => { if (date && cost !== '' && cost != null && +cost) out.push({ date, cost: +cost, cat, desc, ref }); };
+  S.services.forEach(x => add(x.date, x.cost, 'Manutenzione', x.desc || 'Intervento', { svc: x.id }));
+  S.tires.forEach(t => { add(t.startDate, t.cost, 'Gomme', `Gomme ${t.type}${t.brand ? ' ' + t.brand : ''}`); (t.events || []).forEach(e => add(e.date, e.cost, 'Gomme', `Gomme: ${e.kind}`)); });
+  (S.deadlines || []).forEach(d => (d.history || []).forEach(h => add(h.date, h.cost, 'Bollo, assicurazione, revisione', d.name)));
+  S.fuel.forEach(x => add(x.date, x.eur, 'Carburante', `Rifornimento ${fmtNum(x.liters, 1)} l`, { fuel: x.id }));
+  S.expenses.forEach(x => add(x.date, x.cost, x.cat || 'Altro', x.desc, { exp: x.id }));
+  return out.sort((a, b) => b.date.localeCompare(a.date));
+}
+function dlgExpense(x) {
+  const o = x || { date: todayIso(), desc: '', cat: 'Altro', cost: '' };
+  openDialog(`<h2>${x ? 'Modifica spesa' : 'Altra spesa'}</h2>
+    <p class="muted">Interventi, gomme, rifornimenti e scadenze pagate entrano già da soli. Qui metti il resto (lavaggi, accessori, multe, pedaggi...).</p>
+    <label>Cosa</label><input name="desc" value="${esc(o.desc)}" required>
+    <div class="grid2"><div><label>Costo (€)</label><input name="cost" type="number" step="0.01" inputmode="decimal" value="${o.cost}" required></div>
+    <div><label>Data</label><input name="date" type="date" value="${o.date}" required></div></div>
+    <label>Categoria</label><select name="cat">${CATS.map(c => `<option ${c === o.cat ? 'selected' : ''}>${c}</option>`).join('')}</select>
+    ${x ? '<button type="button" class="btn danger small" id="delExp" style="margin-top:12px">Elimina spesa</button>' : ''}`,
+    fd => {
+      const v = { date: fd.get('date'), desc: fd.get('desc').trim(), cat: fd.get('cat'), cost: +fd.get('cost') || 0 };
+      if (x) Object.assign(x, v); else S.expenses.push({ id: uid(), ...v });
+      save(); render(); toast('Spesa salvata');
+    }, f => { const d = $('#delExp', f); if (d) d.onclick = () => confirmBox('Eliminare questa spesa?', 'Elimina', () => { S.expenses = S.expenses.filter(y => y !== x); save(); render(); }); });
+}
+function viewCosts() {
+  const costs = allCosts();
+  const years = [...new Set([String(new Date().getFullYear()), ...costs.map(c => c.date.slice(0, 4))])].sort().reverse();
+  const sel = spYear === 'all' ? costs : costs.filter(c => c.date.startsWith(spYear));
+  const tot = sel.reduce((s, c) => s + c.cost, 0), fuelTot = sel.filter(c => c.cat === 'Carburante').reduce((s, c) => s + c.cost, 0);
+  let km = null;
+  const cur = lastKm();
+  if (spYear === 'all') { const first = costs.length ? costs[costs.length - 1].date : null; if (first) km = cur.km - kmAt(first); }
+  else { const end = spYear === String(new Date().getFullYear()) ? cur.date : spYear + '-12-31'; const a = kmAt(spYear + '-01-01'), b = kmAt(end > cur.date ? cur.date : end); if (a != null && b != null) km = b - a; }
+  const byCat = CATS.map(c => ({ c, v: sel.filter(x => x.cat === c).reduce((s, x) => s + x.cost, 0) })).filter(x => x.v);
+  const max = Math.max(...byCat.map(x => x.v), 1);
+  const fs = fuelStats();
+  const fuelList = [...S.fuel].sort((a, b) => b.date.localeCompare(a.date) || b.km - a.km).slice(0, 8);
+  const perKm = km > 50 ? `<div class="row space"><span>Costo al km</span><b>${fmtNum(tot / km, 2)} €/km</b></div>${fuelTot && tot > fuelTot ? `<div class="row space muted"><span>senza carburante</span><span>${fmtNum((tot - fuelTot) / km, 2)} €/km</span></div>` : ''}<div class="muted">su circa ${fmtKm(km)} km percorsi</div>` : '';
+  const moves = sel.filter(c => c.cat !== 'Carburante');
+  const fuelN = sel.filter(c => c.cat === 'Carburante').length;
+  return `<div class="row space" style="margin-bottom:8px"><h2 style="margin:0">Spese</h2><div class="row"><button class="btn sec" id="addExp">+ Spesa</button><button class="btn" id="addFuel">⛽ Pieno</button></div></div>
+    <div class="chips" style="margin-bottom:12px">${years.map(y => `<button class="chip ${spYear === y ? 'on' : ''}" data-year="${y}">${y}</button>`).join('')}<button class="chip ${spYear === 'all' ? 'on' : ''}" data-year="all">Tutto</button></div>
+    <div class="card"><div class="muted">Totale ${spYear === 'all' ? 'registrato' : spYear}</div><div style="font-size:28px;font-weight:700">${fmtEur(tot) || '0 €'}</div>
+      ${byCat.map(x => `<div style="margin-top:8px"><div class="row space"><span>${x.c}</span><b>${fmtEur(x.v)}</b></div><div class="bar"><i style="width:${(x.v / max * 100).toFixed(0)}%;background:var(--accent)"></i></div></div>`).join('') || '<p class="muted">Nessuna spesa in questo periodo. Il costo si inserisce quando registri un intervento, un pieno o paghi una scadenza.</p>'}
+      ${perKm ? '<div class="section">' + perKm + '</div>' : ''}</div>
+    <div class="card"><div class="row space"><h2 style="margin:0">Consumo</h2>${fs.price ? `<span class="muted">ultimo ${fmtNum(fs.price, 3)} €/l</span>` : ''}</div>
+      ${fs.avg ? `<div class="grid2" style="margin-top:8px"><div><div class="muted">Media</div><b style="font-size:22px">${fmtNum(fs.avg)} l/100 km</b><div class="muted">${fmtNum(100 / fs.avg)} km/l</div></div><div><div class="muted">Ultimo pieno</div><b style="font-size:22px">${fmtNum(fs.last)} l/100 km</b></div></div>` : '<p class="muted">Registra due pieni completi per vedere il consumo. A ogni pieno si aggiornano anche i km.</p>'}
+      ${fuelList.length ? '<div class="section">' + fuelList.map(x => `<div class="pick" data-fuel="${x.id}"><div>${fmtDate(x.date)} · ${fmtKm(x.km)} km<div class="muted">${fmtNum(x.liters, 2)} l${x.eur ? ' · ' + fmtEur(x.eur) : ''}${x.full ? '' : ' · parziale'}</div></div><b>${fs.per[x.id] ? fmtNum(fs.per[x.id]) + ' l/100' : ''}</b></div>`).join('') + '</div>' : ''}</div>
+    <div class="card list"><h2>Movimenti</h2>${moves.map(c => `<div class="row space ${c.ref ? 'tap' : ''}" ${c.ref && c.ref.svc ? `data-svc="${c.ref.svc}"` : ''}${c.ref && c.ref.exp ? `data-exp="${c.ref.exp}"` : ''}><div>${esc(c.desc)}<div class="muted">${fmtDate(c.date)} · ${c.cat}</div></div><b>${fmtEur(c.cost)}</b></div>`).join('') || '<div class="muted">Nessun movimento.</div>'}
+      ${fuelN ? `<div class="muted">+ ${fuelN} rifornimenti (${fmtEur(fuelTot)})</div>` : ''}</div>`;
+}
+
+/* ---------- checklist dopo l'officina ---------- */
+const GENERAL_CHECKS = ['Nessuna spia accesa sul cruscotto', 'Livelli olio e liquidi controllati', 'Tappo olio e coperchi ben chiusi'];
+function checksFor(svc) {
+  const resets = (svc.items || []).map(id => S.items.find(i => i.id === id)).filter(i => i && i.reset).map(i => i.reset);
+  return [...new Set(resets), ...GENERAL_CHECKS];
+}
+function sheetChecklist(svc) {
+  svc.checks = svc.checks || [];
+  const list = checksFor(svc);
+  openSheet(`<h2>Dopo l'officina</h2>
+    <p class="muted">${fmtDate(svc.date)} · ${esc(svc.desc || '')}</p>
+    ${list.map((c, i) => `<label class="check"><input type="checkbox" data-ck="${i}" ${svc.checks.includes(c) ? 'checked' : ''}>${esc(c)}</label>`).join('')}
+    <div class="section"><b>Come si fa il reset</b><p class="muted" style="white-space:pre-wrap">${S.car.resetHow ? esc(S.car.resetHow) : 'Scrivi la procedura nella Scheda auto (campo "Come fare i reset"), così la ritrovi qui ogni volta.'}</p></div>`,
+    f => f.querySelectorAll('[data-ck]').forEach(c => c.onchange = () => {
+      const lbl = list[+c.dataset.ck];
+      svc.checks = svc.checks.filter(x => x !== lbl); if (c.checked) svc.checks.push(lbl);
+      save(); render();
+    }));
+}
+const checkProgress = svc => { const l = checksFor(svc); return { done: l.filter(c => (svc.checks || []).includes(c)).length, tot: l.length }; };
+
+/* ---------- scheda auto ---------- */
+const CAR_FIELDS = [['name', 'Modello'], ['plate', 'Targa'], ['vin', 'Telaio (VIN)'], ['year', 'Immatricolazione'], ['engine', 'Motore'],
+  ['oilSpec', 'Olio motore (specifica)'], ['oilQty', 'Quantità olio con filtro'], ['tireSize', 'Misura gomme'], ['pressF', 'Pressione anteriore'], ['pressR', 'Pressione posteriore'],
+  ['battery', 'Batteria'], ['fuelTank', 'Serbatoio'], ['adblue', 'AdBlue'], ['wipers', 'Spazzole tergicristallo'], ['bulbs', 'Lampadine / altro']];
+function sheetCar() {
+  const c = S.car, filled = CAR_FIELDS.filter(([k]) => c[k]);
+  openSheet(`<div class="row space"><h2 style="margin:0">Scheda auto</h2><button type="button" class="btn small" id="carEdit">Modifica</button></div>
+    ${filled.map(([k, l]) => `<div class="pick" style="cursor:default"><span class="muted">${l}</span><b style="text-align:right">${esc(c[k])}</b></div>`).join('') || '<p class="muted">Ancora vuota. Tocca Modifica e inserisci le misure che ti servono (pressione gomme, olio, batteria...). Le trovi sul libretto, sul montante della portiera o nel Driver\'s Guide.</p>'}
+    ${c.note ? `<div class="section"><b>Note</b><p style="white-space:pre-wrap">${esc(c.note)}</p></div>` : ''}
+    ${c.resetHow ? `<div class="section"><b>Come fare i reset</b><p style="white-space:pre-wrap">${esc(c.resetHow)}</p></div>` : ''}`,
+    f => { $('#carEdit', f).onclick = () => { $('#dlg').close(); dlgCar(); }; });
+}
+function dlgCar() {
+  const c = S.car;
+  openDialog(`<h2>Scheda auto</h2><p class="muted">Compila solo quello che ti serve. Resta solo sul telefono.</p>
+    ${CAR_FIELDS.map(([k, l]) => `<label>${l}</label><input name="${k}" value="${esc(c[k] || '')}">`).join('')}
+    <label>Note</label><textarea name="note" rows="3">${esc(c.note || '')}</textarea>
+    <label>Come fare i reset dopo l'officina</label><textarea name="resetHow" rows="4" placeholder="Es. la procedura che usi (iDrive o app)">${esc(c.resetHow || '')}</textarea>`,
+    fd => {
+      CAR_FIELDS.forEach(([k]) => { c[k] = fd.get(k).trim(); });
+      c.plate = (c.plate || '').toUpperCase(); c.note = fd.get('note').trim(); c.resetHow = fd.get('resetHow').trim();
+      save(); render(); toast('Scheda salvata');
+    });
+}
+
+/* ---------- storico in PDF ---------- */
+function printReport(withCosts) {
+  const names = Object.fromEntries(S.items.map(i => [i.id, i.name]));
+  const c = S.car, cur = lastKm();
+  const svcs = [...S.services].sort((a, b) => a.date.localeCompare(b.date) || a.km - b.km);
+  const td = s => `<td>${s}</td>`;
+  const info = CAR_FIELDS.filter(([k]) => c[k] && !['wipers', 'bulbs'].includes(k)).map(([k, l]) => `<tr><th>${l}</th><td>${esc(c[k])}</td></tr>`).join('');
+  const svcRows = svcs.map(s => `<tr>${td(fmtDate(s.date))}${td(fmtKm(s.km))}${td(esc([s.desc, s.items.map(i => names[i] || i).join(', ')].filter((v, i, a) => v && a.indexOf(v) === i).join(' – ')))}${withCosts ? td(s.cost !== '' && s.cost != null ? fmtEur(s.cost) : '') : ''}</tr>`).join('');
+  const tires = S.tires.map(t => `<tr>${td(t.startDate ? fmtDate(t.startDate) : '')}${td(fmtKm(t.startKm))}${td(esc(`${t.type}${t.brand ? ' ' + t.brand : ''}${t.size ? ' ' + t.size : ''}${t.endKm != null ? ` (smontate a ${fmtKm(t.endKm)} km)` : ' (montate ora)'}`))}${withCosts ? td(t.cost ? fmtEur(t.cost) : '') : ''}</tr>`).join('');
+  const dls = (S.deadlines || []).flatMap(d => (d.history || []).map(h => ({ ...h, name: d.name }))).sort((a, b) => a.date.localeCompare(b.date))
+    .map(h => `<tr>${td(fmtDate(h.date))}${td(esc(h.name))}${withCosts ? td(h.cost ? fmtEur(h.cost) : '') : ''}</tr>`).join('');
+  const totSvc = svcs.reduce((s, x) => s + (+x.cost || 0), 0);
+  const el = document.getElementById('print') || document.body.appendChild(Object.assign(document.createElement('div'), { id: 'print' }));
+  el.innerHTML = `<h1>Storico manutenzione${c.name ? ' – ' + esc(c.name) : ''}</h1>
+    <p>${c.plate ? 'Targa ' + esc(c.plate) + ' · ' : ''}Km attuali ${fmtKm(cur.km)} (al ${fmtDate(cur.date)}) · Documento generato il ${fmtDate(todayIso())}</p>
+    ${info ? `<h2>Dati auto</h2><table>${info}</table>` : ''}
+    <h2>Interventi (${svcs.length})</h2><table><tr><th>Data</th><th>Km</th><th>Lavori</th>${withCosts ? '<th>Costo</th>' : ''}</tr>${svcRows}${withCosts && totSvc ? `<tr><th colspan="3">Totale</th><th>${fmtEur(totSvc)}</th></tr>` : ''}</table>
+    ${tires ? `<h2>Gomme</h2><table><tr><th>Data</th><th>Km</th><th>Gomme</th>${withCosts ? '<th>Costo</th>' : ''}</tr>${tires}</table>` : ''}
+    ${dls ? `<h2>Revisioni e scadenze pagate</h2><table><tr><th>Data</th><th>Cosa</th>${withCosts ? '<th>Costo</th>' : ''}</tr>${dls}</table>` : ''}`;
+  const old = document.title;
+  document.title = `Storico manutenzione ${c.plate || ''} ${todayIso()}`.trim();
+  setTimeout(() => { window.print(); document.title = old; }, 50);
+}
+function dlgReport() {
+  openDialog(`<h2>Storico in PDF</h2>
+    <p class="muted">Si apre la stampa del telefono: scegli <b>Salva come PDF</b>. Le note personali degli interventi non vengono incluse.</p>
+    <label class="check"><input type="checkbox" name="costs">Includi i costi</label>`,
+    fd => { printReport(!!fd.get('costs')); });
+  $('#dlgForm button[type=submit]').textContent = 'Crea PDF';
+}
+
 /* ---------- viste ---------- */
 function viewHome() {
   const cur = lastKm(), rate = kmPerDay();
@@ -577,7 +839,7 @@ function viewHome() {
     <div class="row"><button class="btn" id="wImp">Ripristina backup</button><button class="btn sec" id="wKm">Parti da zero: inserisci i km</button></div></div>`;
   return `<div class="card km-hero tap" id="kmHero"><div><div class="muted">Km attuali</div><div class="big">${fmtKm(cur.km)}</div>
     <div class="muted">al ${fmtDate(cur.date)} · media ${fmtKm(rate * 30)} km/mese</div></div>
-    <button class="btn" id="kmBtn">+ Km</button></div>
+    <div style="display:flex;flex-direction:column;gap:6px"><button class="btn" id="kmBtn">+ Km</button><button class="btn sec small" id="fuelBtn">⛽ Pieno</button></div></div>
     ${alerts.join('')}${dlHtml}${cards}`;
 }
 function viewLog() {
@@ -585,13 +847,14 @@ function viewLog() {
   const list = [...S.services].sort((a, b) => b.date.localeCompare(a.date) || b.km - a.km);
   const tot = S.services.reduce((s, x) => s + (+x.cost || 0), 0);
   return `<div class="row space" style="margin-bottom:12px"><div class="muted">${list.length} interventi · spese registrate ${fmtEur(tot)}</div>
-    <button class="btn" id="addSvc">+ Intervento</button></div>
+    <div class="row"><button class="btn sec" id="pdfBtn">📄 PDF</button><button class="btn" id="addSvc">+ Intervento</button></div></div>
     <p class="hint" style="text-align:left">Tocca un intervento per modificarlo.</p>
     <div class="card list">${list.map(s => `<div class="tap" data-svc="${s.id}">
       <div class="row space"><b>${fmtDate(s.date)}</b><span class="muted">${fmtKm(s.km)} km ${s.cost !== '' && s.cost != null ? '· ' + fmtEur(s.cost) : ''}</span></div>
       ${s.desc ? `<div>${esc(s.desc)}</div>` : ''}
       ${s.items.length ? `<div class="muted">${s.items.map(i => esc(names[i] || i)).join(', ')}</div>` : ''}
       ${s.note ? `<div class="muted">📝 ${esc(s.note)}</div>` : ''}
+      ${(() => { const c = checkProgress(s); return s.checks && c.done < c.tot ? `<div class="muted" style="color:var(--order)">Checklist dopo l'officina: ${c.done}/${c.tot}</div>` : ''; })()}
     </div>`).join('')}</div>`;
 }
 function viewTires() {
@@ -637,9 +900,9 @@ function viewTodo() {
 }
 function viewSettings() {
   const st = S.settings;
-  return `<div class="card"><h2>Auto</h2>
-    <div class="grid2"><div><label>Modello</label><input id="carName" value="${esc(S.car.name)}"></div>
-    <div><label>Targa</label><input id="carPlate" value="${esc(S.car.plate)}" style="text-transform:uppercase"></div></div></div>
+  return `<div class="card"><div class="row space"><div><h2 style="margin:0">Scheda auto</h2><div class="muted">${esc([S.car.name, S.car.plate].filter(Boolean).join(' · ') || 'Modello, targa, misure, olio, pressioni')}</div></div>
+    <button class="btn sec small" id="carOpen">Apri ›</button></div>
+    <div class="row" style="margin-top:10px"><button class="btn sec small" id="pdfSet">📄 Storico in PDF</button></div></div>
     <div class="card"><h2>Avvisi</h2>
     <div class="grid2"><div><label>Ordina pezzi: km prima</label><input type="number" data-set="orderKm" value="${st.orderKm}"></div>
     <div><label>Imminente: km prima</label><input type="number" data-set="soonKm" value="${st.soonKm}"></div>
@@ -654,14 +917,14 @@ function viewSettings() {
     <div class="card"><h2>Dati</h2><p class="muted">I dati restano solo su questo telefono. Fai ogni tanto un backup.</p>
     <div class="row"><button class="btn sec" id="exp">Esporta backup</button><button class="btn sec" id="imp">Ripristina backup</button></div>
     <div class="row" style="margin-top:10px"><button class="btn danger small" id="reset">Cancella tutti i dati</button></div></div>
-    <p class="muted" style="text-align:center">${esc(S.car.name)} · ${esc(S.car.plate)} · versione web 2.0</p>`;
+    <p class="muted" style="text-align:center">${esc(S.car.name)} · ${esc(S.car.plate)} · versione web 2.1</p>`;
 }
 
 /* ---------- render ---------- */
 function render() {
   $('#subtitle').textContent = [S.car.name, S.car.plate].filter(Boolean).join(' · ');
   const v = $('#view');
-  v.innerHTML = { home: viewHome, log: viewLog, tires: viewTires, todo: viewTodo, settings: viewSettings }[tab]();
+  v.innerHTML = { home: viewHome, log: viewLog, parts: viewParts, costs: viewCosts, tires: viewTires, todo: viewTodo, settings: viewSettings }[tab]();
   document.querySelectorAll('nav button').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
   const on = (sel, fn) => { const e = $(sel, v); if (e) e.onclick = fn; };
   if (tab === 'home') {
@@ -669,7 +932,8 @@ function render() {
     v.querySelectorAll('[data-ord]').forEach(b => b.onclick = e => { e.stopPropagation(); toggleOrdered(b.dataset.ord); });
     v.querySelectorAll('[data-done]').forEach(b => b.onclick = e => { e.stopPropagation(); dlgService(null, b.dataset.done); });
     v.querySelectorAll('[data-card]').forEach(c => c.onclick = () => dlgItemCard(c.dataset.card));
-    if ($('#kmHero', v)) $('#kmHero', v).onclick = e => { if (e.target.id !== 'kmBtn') sheetKm(); };
+    on('#fuelBtn', e => { e.stopPropagation(); dlgFuel(); });
+    if ($('#kmHero', v)) $('#kmHero', v).onclick = e => { if (e.target.id !== 'kmBtn' && e.target.id !== 'fuelBtn') sheetKm(); };
     v.querySelectorAll('[data-go]').forEach(a => a.onclick = () => {
       const g = a.dataset.go, sts = allStatuses();
       if (g === 'km') dlgKm();
@@ -681,8 +945,22 @@ function render() {
     v.querySelectorAll('[data-dl]').forEach(b => b.onclick = () => dlgDeadline(S.deadlines.find(x => x.id === b.dataset.dl)));
   }
   if (tab === 'log') {
-    on('#addSvc', () => dlgService());
+    on('#addSvc', () => dlgService()); on('#pdfBtn', dlgReport);
     v.querySelectorAll('[data-svc]').forEach(d => d.onclick = () => dlgService(S.services.find(s => s.id === d.dataset.svc)));
+  }
+  if (tab === 'parts') {
+    on('#addPart', () => dlgPart());
+    on('#copyList', () => shareText(partsListText(allStatuses().filter(r => ['order', 'soon', 'due'].includes(r.level) && !S.ordered[r.item.id])), 'Lista copiata'));
+    v.querySelectorAll('[data-part]').forEach(d => d.onclick = () => dlgPart(S.parts.find(p => p.id === d.dataset.part)));
+    v.querySelectorAll('[data-addpart]').forEach(b => b.onclick = () => dlgPart(null, b.dataset.addpart));
+    v.querySelectorAll('[data-ord]').forEach(b => b.onclick = () => toggleOrdered(b.dataset.ord));
+  }
+  if (tab === 'costs') {
+    on('#addExp', () => dlgExpense()); on('#addFuel', () => dlgFuel());
+    v.querySelectorAll('[data-year]').forEach(b => b.onclick = () => { spYear = b.dataset.year; render(); });
+    v.querySelectorAll('[data-fuel]').forEach(d => d.onclick = () => dlgFuel(S.fuel.find(x => x.id === d.dataset.fuel)));
+    v.querySelectorAll('[data-svc]').forEach(d => d.onclick = () => dlgService(S.services.find(x => x.id === d.dataset.svc)));
+    v.querySelectorAll('[data-exp]').forEach(d => d.onclick = () => dlgExpense(S.expenses.find(x => x.id === d.dataset.exp)));
   }
   if (tab === 'tires') { on('#newTires', dlgNewTires); on('#tireEv', dlgTireEvent); }
   if (tab === 'todo') {
@@ -694,8 +972,7 @@ function render() {
   }
   if (tab === 'settings') {
     v.querySelectorAll('[data-set]').forEach(i => i.onchange = () => { S.settings[i.dataset.set] = +i.value || 0; save(); toast('Salvato'); });
-    $('#carName', v).onchange = e => { S.car.name = e.target.value.trim(); save(); render(); };
-    $('#carPlate', v).onchange = e => { S.car.plate = e.target.value.trim().toUpperCase(); save(); render(); };
+    on('#carOpen', sheetCar); on('#pdfSet', dlgReport);
     $('#tireMax', v).onchange = e => { S.tireMaxKm = +e.target.value || 0; save(); toast('Salvato'); };
 
     on('#kmCal', () => calLink('Aggiorna i km dell\'auto', addDays(midnight(), 7), 'Apri Manutenzione Auto e inserisci i km.', 'RRULE:FREQ=WEEKLY'));
@@ -705,6 +982,8 @@ function render() {
     on('#reset', () => confirmBox('Cancellare tutti i dati da questo telefono? Fai prima un backup.', 'Cancella', () => { S = fromSeed(); save(); render(); }));
   }
 }
+$('#hCar').onclick = () => { if (S) sheetCar(); };
+$('#hSet').onclick = () => { tab = 'settings'; render(); window.scrollTo(0, 0); };
 document.querySelectorAll('nav button').forEach(b => b.onclick = () => { tab = b.dataset.tab; render(); window.scrollTo(0, 0); });
 document.addEventListener('visibilitychange', () => { if (!document.hidden && S) render(); });
 
